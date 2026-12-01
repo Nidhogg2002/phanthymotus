@@ -1864,7 +1864,7 @@ def _obstacle_reference(odom, depth):
     return pose
 
 
-def _reactive_decision(depth, config, state, track, feedback, ego, dt):
+def _reactive_decision(depth, config, state, track, ego, dt):
     stop = _twist(0., 0., 0.)
     geometry = (depth or {}).get("relative_camera_geometry") if state.use_body_mount is False else None
     geometry = geometry or config.scan_geometry or config.local_geometry
@@ -1892,10 +1892,6 @@ def _reactive_decision(depth, config, state, track, feedback, ego, dt):
     admission = min(state.dwa_admission_ms / 1000, period)
     hold = (config.watchdog_ms + 50) / 1000 + admission
 
-    def clears(vx, wz):
-        return camera_arc_clear(geometry, config, (vx, 0., wz), state.commanded,
-                                state.command_tail, admission, occupied=(occupied,), measured=feedback)
-
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
     floor_x, _ = _local_velocity_limits(config, 1.)[0]
     room = max(0., distance - config.arrival_min_distance_m)
@@ -1914,7 +1910,7 @@ def _reactive_decision(depth, config, state, track, feedback, ego, dt):
         braking=config.motion_braking[0], hold=hold, forward_floor=floor_x,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego,
-        dt=dt, clears=clears, cell=local_path.RESOLUTION / 2,
+        dt=dt, cell=local_path.RESOLUTION / 2,
         forward_stop=float(geometry.base_from_optical[0, 3]) + config.obstacle_stop_m)
     state.dwa_trace["branch"] = "reactive"
     return Decision(_twist(vx, 0., wz), AVOIDING if state.reactive.remaining or not vx else APPROACHING,
@@ -2167,7 +2163,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 state.command_tail = (0., 0., 0.)
 
         if config.reactive_experiment:
-            return _reactive_decision(depth, config, state, track, feedback, ego, dt)
+            return _reactive_decision(depth, config, state, track, ego, dt)
 
         scan = state.active_scan
         scan.keep_physical_views = config.local_controller == "dwa"

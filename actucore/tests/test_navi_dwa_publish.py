@@ -4604,39 +4604,21 @@ def test_missing_mount_cannot_renew_the_physical_gate_on_the_queued_wire(monkeyp
     assert card._plan_camera_successor(check, message["values"], 400, 1050, snapshot=snapshot) is None
 
 
-@pytest.mark.parametrize("clear", [False, True])
-def test_reactive_in_place_turn_is_checked_at_the_wire(monkeypatch, clear):
+@pytest.mark.parametrize("forward", [0., .3])
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_reactive_commands_bypass_wire_sweep(monkeypatch, forward, scheduled):
     card, packets, clock = direct_tracking_card(monkeypatch, body=True)
     card._config.reactive_experiment = True
-    card._wire_moving = True
-    values = [0., 0., 0., 0., 0., .3]
+    values = [forward, 0., 0., 0., 0., .3]
     message = card._command_message(values, clock[0] / 1000, clock[0])
-    calls = []
 
-    def sweep(packet, check, snapshot, now):
-        calls.append(packet["values"])
-        return (packet, now + 100) if clear else None
+    def unexpected_sweep(*args, **kwargs):
+        pytest.fail("reactive command entered the wire sweep")
 
-    monkeypatch.setattr(card, "_direct_sweep", sweep)
-    card._publish_command(message)
-    assert calls == [values]
-    assert packets[-1]["values"] == (values if clear else [0.] * 6)
-
-
-@pytest.mark.parametrize("reactive_mode", [False, True])
-def test_reactive_sweep_can_slow_forward_without_dropping_executable_yaw(monkeypatch, reactive_mode):
-    card, _, clock = direct_tracking_card(monkeypatch, body=False)
-    card._config.reactive_experiment = reactive_mode
-    snap = card._observation_snapshot(with_capture_timing=True)
-    message = card._command_message([.30, 0., 0., 0., 0., .8], clock[0] / 1000, clock[0])
-    monkeypatch.setattr(card, "_deadband_for", lambda _: [0., 0., 0., 0., 0., .8])
-    monkeypatch.setattr(
-        policy, "camera_arc_clear",
-        lambda geometry, config, twist, *a, **kw: twist == (.15, 0., .8),
-    )
-    checked = card._direct_sweep(message, None, snap, clock[0])
-    if reactive_mode:
-        assert checked is not None
-        assert checked[0]["values"] == [.15, 0., 0., 0., 0., .8]
+    monkeypatch.setattr(card, "_direct_sweep", unexpected_sweep)
+    if scheduled:
+        card._command_timer = object()
+        assert card._stage_command(message, card._output_epoch)
     else:
-        assert checked is None
+        card._publish_command(message)
+    assert packets[-1]["values"] == values

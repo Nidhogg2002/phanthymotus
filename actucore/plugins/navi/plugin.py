@@ -3020,12 +3020,8 @@ class NaviPlugin:
                 geometry, config, tuple(values[i] for i in (0, 1, 5)), held_prior, tail, remaining,
                 occupied=occupied, measured=measured, initial_rates=initial_rates,
                 remaining_hold_s=remaining + (config.watchdog_ms + 50) / 1000) else None)
-        candidates = [list(values)] + [[value * scale for value in values] for scale in (.75, .5, .25)]
-        if self._config.reactive_experiment and values[0] > 0. and values[5]:
-            # A yaw at the drive deadband cannot be scaled down. Try less
-            # forward travel with the same executable yaw and the same sweep.
-            candidates.extend([values[0] * scale, *values[1:]] for scale in (.75, .5, .25))
-        for candidate in candidates:
+        for scale in (1., .75, .5, .25):
+            candidate = list(values) if scale == 1. else [value * scale for value in values]
             if policy_mod.apply_deadband(candidate, self._deadband_for(candidate)) != candidate:
                 continue
             twist = tuple(candidate[i] for i in (0, 1, 5))
@@ -3352,6 +3348,10 @@ class NaviPlugin:
                 prefix_deadline = min(feedback_ms + self._config.max_feedback_gap_ms,
                                       depth_ms + self._config.depth_age_limit_ms)
         recheck_deadline = None
+        if self._config.reactive_experiment and any(values):
+            # Keep observation and feedback expiry without the swept-path renewal.
+            recheck_deadline = planning_ms + admission_ms
+            stale = stale or now_ms >= recheck_deadline
         recheck_blocked = False
         guard = origin.acceptance.motion_guard if origin else None
         corner_only = bool((guard is not None and guard.corner_only)
@@ -3367,7 +3367,8 @@ class NaviPlugin:
                                              objects_ms if target_observed or visual_probe else 0,
                                              renewable=target_observed and bounded_age, input_revision=input_revision,
                                              target_source=observation_source(objects))
-                         if (origin is not None or camera_arc or (bounded_age and (objects is not None or corner_only)))
+                         if not self._config.reactive_experiment
+                         and (origin is not None or camera_arc or (bounded_age and (objects is not None or corner_only)))
                          and values == decision.values else None)
         if camera_arc and forward_check is not None:
             forward_check = replace(forward_check, target_receipt_ms=objects_ms)
@@ -5567,19 +5568,20 @@ class NaviPlugin:
             if work is None or work.stop_reason is None:
                 return False
         work = self._scheduled_command
-        direct = (origin is None and prediction is None and message["values"][0] > 0.
+        direct = (not self._config.reactive_experiment and origin is None and prediction is None
+                  and message["values"][0] > 0.
                   and self._config.local_controller == "dwa" and self._config.local_planning
                   and self._config.local_geometry is not None
                   and (work is None or work.turn is None and work.leg is None and work.camera_arc_end_ms is None)
                   and (work is not None or not self._state.camera_arc_selected))
         camera_write = any(message["values"]) and work is not None and work.camera_arc_end_ms is not None
-        search_write = (origin is None and prediction is None and work is not None and work.command_only
+        search_write = (not self._config.reactive_experiment and origin is None and prediction is None
+                        and work is not None and work.command_only
                         and work.turn is None and work.leg is None and work.camera_arc_end_ms is None
                         and message["values"][5] and not any(message["values"][:5])
                         and self._config.local_controller == "dwa" and self._config.local_planning
                         and self._config.local_geometry is not None)
-        reactive_write = self._config.reactive_experiment and any(message["values"])
-        sweep_wire = direct or camera_write or search_write or reactive_write
+        sweep_wire = direct or camera_write or search_write
         if sweep_wire:
             staged = self._staged_forward_check
             check = (work.forward_check if work is not None else

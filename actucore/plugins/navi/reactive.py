@@ -25,8 +25,8 @@ def braking_speed(room, braking, hold):
 
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
-            dt, clears, cell=0., standstill_floor=None, forward_stop=0.):
-    """Blend target attraction with bounded repulsion, then check the outgoing arc."""
+            dt, cell=0., standstill_floor=None, forward_stop=0.):
+    """Blend target attraction and bounded repulsion with forward braking."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
     width = half_width + margin + cell
@@ -105,7 +105,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
 
     if opening and obstacle_ahead:
         vx, _ = proposed(0., gate - stop_line)
-        return (vx, 0.) if vx and clears(vx, 0.) else (0., 0.)
+        return vx, 0.
     if state.edge is not None:
         ef, el = state.edge
         along = math.cos(state.axis) * ef + math.sin(state.axis) * el
@@ -114,32 +114,17 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         heading = state.axis + state.side * min(.57, math.atan2(offset, max(.45, along - .20)))
     elif obstacle_ahead:
         row = (f >= obstacle_range - .10) & (f <= obstacle_range + .32)
-        choices = []
-        for side, edge in ((1, float(np.min(r[row], initial=0.))),
-                           (-1, float(np.max(r[row], initial=0.)))):
-            angle = side * math.atan2(abs(edge) + width + .16, max(.35, obstacle_range))
-            choices.append((abs(angle - target_yaw * .20), side, edge, angle))
-        for _, side, edge, angle in sorted(choices):
-            vx, wz = proposed(max(-.57, min(.57, angle)), math.inf)
-            if wz and clears(vx, wz):
-                state.side = side
-                state.axis = 0.
-                state.edge = (obstacle_range, -edge)
-                state.remaining = obstacle_range + rear + .45
-                return vx, wz
-        _, _, _, heading = min(choices)
+        left_edge = float(np.min(r[row], initial=0.))
+        right_edge = float(np.max(r[row], initial=0.))
+        left_angle = math.atan2(-left_edge + width + .16, max(.35, obstacle_range))
+        right_angle = -math.atan2(right_edge + width + .16, max(.35, obstacle_range))
+        if abs(left_angle - target_yaw * .20) < abs(right_angle - target_yaw * .20):
+            state.side, edge, heading = 1, left_edge, left_angle
+        else:
+            state.side, edge, heading = -1, right_edge, right_angle
+        state.axis = 0.
+        state.edge = (obstacle_range, -edge)
+        state.remaining = obstacle_range + rear + .45
         heading = max(-.57, min(.57, heading))
     room = obstacle_range - stop_line if obstacle_ahead else math.inf
-    if state.edge is not None:
-        vx, wz = proposed(heading, math.inf)
-        if vx and (wz or not obstacle_ahead) and clears(vx, wz):
-            return vx, wz
-
-    vx, wz = proposed(heading, room)
-    for speed_scale in (1., .65, .4):
-        forward = vx * speed_scale
-        yaw = math.copysign(max(yaw_floor, abs(wz) * speed_scale), wz) if wz else 0.
-        if forward > 0. and forward >= forward_floor and clears(forward, yaw):
-            return forward, yaw
-    _, turn = proposed(heading, 0.)
-    return (0., turn) if turn and clears(0., turn) else (0., 0.)
+    return proposed(heading, room)
