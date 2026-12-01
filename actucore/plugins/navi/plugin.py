@@ -38,6 +38,7 @@ from copy import copy, deepcopy
 import json
 import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -469,6 +470,7 @@ class NaviPlugin:
         # DWA is standard for every card. Normalize the retired selector from
         # startup YAML and saved instances before starts rebuild the Config.
         self._cfg["local_controller"] = "dwa"
+        self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT") == "1"
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = self._cfg.get("topic") or DEFAULT_TOPIC
@@ -3018,8 +3020,12 @@ class NaviPlugin:
                 geometry, config, tuple(values[i] for i in (0, 1, 5)), held_prior, tail, remaining,
                 occupied=occupied, measured=measured, initial_rates=initial_rates,
                 remaining_hold_s=remaining + (config.watchdog_ms + 50) / 1000) else None)
-        for scale in (1., .75, .5, .25):
-            candidate = list(values) if scale == 1. else [value * scale for value in values]
+        candidates = [list(values)] + [[value * scale for value in values] for scale in (.75, .5, .25)]
+        if self._config.reactive_experiment and values[0] > 0. and values[5]:
+            # A yaw at the drive deadband cannot be scaled down. Try less
+            # forward travel with the same executable yaw and the same sweep.
+            candidates.extend([values[0] * scale, *values[1:]] for scale in (.75, .5, .25))
+        for candidate in candidates:
             if policy_mod.apply_deadband(candidate, self._deadband_for(candidate)) != candidate:
                 continue
             twist = tuple(candidate[i] for i in (0, 1, 5))
@@ -5572,7 +5578,8 @@ class NaviPlugin:
                         and message["values"][5] and not any(message["values"][:5])
                         and self._config.local_controller == "dwa" and self._config.local_planning
                         and self._config.local_geometry is not None)
-        sweep_wire = direct or camera_write or search_write
+        reactive_write = self._config.reactive_experiment and any(message["values"])
+        sweep_wire = direct or camera_write or search_write or reactive_write
         if sweep_wire:
             staged = self._staged_forward_check
             check = (work.forward_check if work is not None else

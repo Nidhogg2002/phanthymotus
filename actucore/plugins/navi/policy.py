@@ -74,7 +74,7 @@ from .active_scan import (ANGLE, ANGLE_TOLERANCE, ActiveScan, CAMERA_OCCUPANCY_M
 from .depth import has_valid_returns, observation_ms
 from .track import AssociationSnapshot, ObservationFrame, Track, Tracker, observation_source, observation_transform, target_objects
 from . import local_path
-from . import dwa
+from . import dwa, reactive
 from . import motion as motion_model
 from .local_path import FORWARD, RIGHT, Detour, Geometry, PlanCache
 from .odom import PlanarPose, planar_axes, planar_feedback
@@ -150,6 +150,7 @@ class Config:
     # Navi enables DWA by default; legacy remains an internal fallback/reference.
     local_controller: str = "dwa"  # "legacy" or "dwa"
     dwa_horizon_s: float = 1.2
+    reactive_experiment: bool = False
     dwa_samples: int = 64
     motion_acceleration: tuple = motion_model._DEFAULT_ACCELERATION
     motion_braking: tuple = motion_model._DEFAULT_BRAKING
@@ -755,6 +756,7 @@ class State:
     # sidestep nobody asked for.
     vy_gate: Gate = field(default_factory=Gate)
     escape_side: float = 0.0
+    reactive: reactive.Avoidance = field(default_factory=reactive.Avoidance)
     side_stall_s: dict[float, float] = field(default_factory=dict)
     side_compare_frame: int | None = None
     side_better_frames: int = 0
@@ -1571,7 +1573,10 @@ def step(*, detections, depth, odom, config: Config, state: State,
             state.dwa_selected = False
             if proposal is not None:
                 trace["veto_reason"] = trace["veto_reason"] or "postcheck_veto"
-            trace["controller_used"] = "legacy" if final is not None and any(final) else "stop"
+            if final is not None and any(final):
+                trace["controller_used"] = "reactive" if config.reactive_experiment else "legacy"
+            else:
+                trace["controller_used"] = "stop"
         trace["final_twist"] = final
         if trace["fallback_reason"] is None and not state.dwa_selected:
             unavailable = _dwa_unavailable_reason(depth, config, state)
@@ -1859,6 +1864,63 @@ def _obstacle_reference(odom, depth):
     return pose
 
 
+def _reactive_decision(depth, config, state, track, feedback, ego, dt):
+    stop = _twist(0., 0., 0.)
+    geometry = (depth or {}).get("relative_camera_geometry") if state.use_body_mount is False else None
+    geometry = geometry or config.scan_geometry or config.local_geometry
+    if depth is None or depth.get("map") is None or geometry is None:
+        return Decision(stop, BLIND, "反应式避障：等待有效深度")
+    if geometry.base_from_optical is not None and geometry.base_from_optical[0, 2] < .75:
+        return Decision(stop, BLIND, "反应式避障：相机未覆盖车体前方")
+    live_range = bool(track is not None and track.observed and track.measured_range_m is not None)
+    available = bool(track is not None and track.range_known and track.since_obs_s <= config.max_coast_s)
+    if not available and (state.reactive.remaining <= 0. or state.reactive.target_room <= 0.):
+        return Decision(stop, BLIND, "反应式避障：等待目标")
+    distance = (track.measured_range_m if live_range else track.range_m if available else
+                state.reactive.target_room + config.arrival_min_distance_m)
+    angle = -track.bearing_rad if available else 0.
+    bearing = _clamp(-angle / max(1e-6, config.half_fov_rad), 1.)
+    if (live_range and config.arrival_min_distance_m <= distance <= config.arrival_distance_m
+            and abs(bearing) <= config.arrive_align_tol):
+        state.arrived = True
+        return Decision(stop, ARRIVED, "目标距离和朝向已达标", distance_m=distance, bearing=bearing)
+    grid = local_path.project_observation(depth, geometry, require_valid_depth=True, check_free_space=False)
+    if grid is None:
+        return Decision(stop, BLIND, "反应式避障：无法投影深度")
+    occupied = local_path.occupied_squares(grid[1])
+    period = state.camera_period_ms / 1000
+    admission = min(state.dwa_admission_ms / 1000, period)
+    hold = (config.watchdog_ms + 50) / 1000 + admission
+
+    def clears(vx, wz):
+        return camera_arc_clear(geometry, config, (vx, 0., wz), state.commanded,
+                                state.command_tail, admission, occupied=(occupied,), measured=feedback)
+
+    yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
+    floor_x, _ = _local_velocity_limits(config, 1.)[0]
+    room = max(0., distance - config.arrival_min_distance_m)
+    state.reactive.target_room = (room if live_range else
+                                  max(0., min(room, state.reactive.target_room - max(0., ego[0]) * dt)))
+    room = state.reactive.target_room
+    speed = min(config.vx_max, max(0., _forward_gain(
+        config, state, distance, live_range, distance <= config.arrival_distance_m, dt
+    ) * room))
+    if distance <= config.arrival_distance_m and speed < floor_x:
+        speed = 0.
+    vx, wz = reactive.command(
+        occupied.centers, angle, room, state.reactive,
+        front=geometry.front, rear=geometry.rear, half_width=config.half_width_m,
+        margin=config.clearance_margin_m, speed=speed, yaw_limit=config.wz_max,
+        braking=config.motion_braking[0], hold=hold, forward_floor=floor_x,
+        yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
+        yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego,
+        dt=dt, clears=clears, cell=local_path.RESOLUTION / 2,
+        forward_stop=float(geometry.base_from_optical[0, 3]) + config.obstacle_stop_m)
+    state.dwa_trace["branch"] = "reactive"
+    return Decision(_twist(vx, 0., wz), AVOIDING if state.reactive.remaining or not vx else APPROACHING,
+                    "反应式避障" if vx or wz else "反应式避障：无可执行指令", distance_m=distance, bearing=bearing)
+
+
 def _decide(detections, depth, odom, config: Config, state: State,
             dt: float, *, control_period_s: float | None, objects_ms=0) -> Decision:
     """One tick.
@@ -2014,6 +2076,8 @@ def _decide(detections, depth, odom, config: Config, state: State,
             refresh_target = reobserved_target = False
 
     feedback = planar_feedback(odom) if config.local_planning else None
+    if config.reactive_experiment and (not config.local_planning or config.local_geometry is None):
+        return Decision(_twist(0., 0., 0.), BLIND, "反应式避障：缺少车身或相机几何")
     if config.local_planning and config.local_geometry is not None:
         speed_missing = (feedback is None or speed_stale
                          or (state.uses_received_speed and (
@@ -2101,6 +2165,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
             state.command_tail_s = max(0., state.command_tail_s - dt)
             if not state.command_tail_s:
                 state.command_tail = (0., 0., 0.)
+
+        if config.reactive_experiment:
+            return _reactive_decision(depth, config, state, track, feedback, ego, dt)
 
         scan = state.active_scan
         scan.keep_physical_views = config.local_controller == "dwa"
